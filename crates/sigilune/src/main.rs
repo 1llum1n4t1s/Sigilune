@@ -9,7 +9,7 @@ use sigilune_core::cert::{self, Cert};
 use sigilune_core::session::{self, LoginPolicy};
 use sigilune_core::{DEFAULT_TIMESTAMP_URL, credential, manifest, signtool, verify};
 use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use zeroize::Zeroizing;
 
@@ -215,28 +215,25 @@ fn sign_hash(digest: &str, no_login: bool) -> Result<()> {
     Ok(())
 }
 
+/// 絶対パスへ揃え、ファイルとして存在することを確かめる。
+fn existing_file(path: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))?;
+    if !abs.is_file() {
+        bail!("not a file: {}", abs.display());
+    }
+    Ok(abs)
+}
+
 fn sign_manifest(a: SignManifestArgs) -> Result<()> {
     if a.files.is_empty() && a.application.is_none() {
         bail!("no manifest to sign (pass files and/or --application)");
     }
-    let mut files = Vec::new();
-    for f in &a.files {
-        let abs = std::path::absolute(f).with_context(|| format!("resolving {}", f.display()))?;
-        if !abs.is_file() {
-            bail!("not a file: {}", abs.display());
-        }
-        files.push(abs);
-    }
-    let application = match &a.application {
-        Some(p) => {
-            let abs = std::path::absolute(p)?;
-            if !abs.is_file() {
-                bail!("not a file: {}", abs.display());
-            }
-            Some(abs)
-        }
-        None => None,
-    };
+    let files = a
+        .files
+        .iter()
+        .map(|f| existing_file(f))
+        .collect::<Result<Vec<_>>>()?;
+    let application = a.application.as_deref().map(existing_file).transpose()?;
     let tool = manifest::find_tool()?;
     let me = std::env::current_exe().context("locating sigilune.exe")?;
 
@@ -417,17 +414,21 @@ fn status(json: bool) -> Result<()> {
 }
 
 fn logout(forget: bool) -> Result<()> {
-    let removed = session::clear_cache()?;
-    println!(
-        "{}",
-        if removed {
-            "Deleted the cached session."
-        } else {
-            "No cached session."
-        }
-    );
-    if forget {
-        let removed = credential::delete()?;
+    // 登録を先に消す。逆順だと、間に割り込んだ別プロセスが残っている登録でログインし、セッションを作り直す。
+    // 片方が失敗しても、もう片方は消す。
+    let registration = forget.then(credential::delete);
+    let session = session::clear_cache();
+    if let Ok(removed) = session {
+        println!(
+            "{}",
+            if removed {
+                "Deleted the cached session."
+            } else {
+                "No cached session."
+            }
+        );
+    }
+    if let Some(Ok(removed)) = registration {
         println!(
             "{}",
             if removed {
@@ -437,6 +438,8 @@ fn logout(forget: bool) -> Result<()> {
             }
         );
     }
+    session?;
+    registration.transpose()?;
     Ok(())
 }
 
@@ -464,10 +467,7 @@ fn prepare_targets(
     let mut out: Vec<PathBuf> = Vec::new();
     let mut skipped = Vec::new();
     for f in files {
-        let abs = std::path::absolute(f).with_context(|| format!("resolving {}", f.display()))?;
-        if !abs.is_file() {
-            bail!("not a file: {}", abs.display());
-        }
+        let abs = existing_file(f)?;
         if out
             .iter()
             .any(|p| p.as_os_str().eq_ignore_ascii_case(abs.as_os_str()))
@@ -475,6 +475,14 @@ fn prepare_targets(
             continue;
         }
         let r = verify::inspect(&abs)?;
+        // 読めないだけのファイルを「署名済み」と取り違えて上書きを勧めない。
+        if r.status == verify::CRYPT_E_FILE_ERROR {
+            bail!(
+                "cannot read {} ({}); is another program using it?",
+                abs.display(),
+                r.status_text()
+            );
+        }
         if r.status == verify::TRUST_E_SUBJECT_FORM_UNKNOWN {
             bail!("signtool cannot sign this format: {}", abs.display());
         }
@@ -527,7 +535,8 @@ fn sign(a: SignArgs) -> Result<()> {
     let tool = signtool::find_signtool()?;
     let dlib = signtool::find_dlib()?;
     // 先にセッションを確立し、署名者を確定させる（dlib はこのキャッシュを使う）。
-    let s = session::acquire(policy(a.no_login))?;
+    let login = policy(a.no_login);
+    let s = session::acquire(login)?;
     let expected = Cert::from_der(s.certificate_der())?.common_name();
     drop(s);
 
@@ -539,6 +548,7 @@ fn sign(a: SignArgs) -> Result<()> {
             timestamp_url: Some(&a.timestamp_url),
             description: a.description.as_deref(),
             description_url: a.description_url.as_deref(),
+            login,
         },
         &files,
     )?;

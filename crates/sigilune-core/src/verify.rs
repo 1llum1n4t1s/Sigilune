@@ -12,9 +12,9 @@ use std::path::Path;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation;
 use windows_sys::Win32::Security::WinTrust::{
-    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
-    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
-    WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvSignerFromChain,
+    CRYPT_PROVIDER_SGNR, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+    WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
+    WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvSignerFromChain,
     WTHelperProvDataFromStateData, WinVerifyTrust,
 };
 
@@ -26,6 +26,8 @@ const TRUST_E_NOSIGNATURE: u32 = Foundation::TRUST_E_NOSIGNATURE as u32;
 pub const TRUST_E_SUBJECT_FORM_UNKNOWN: u32 = Foundation::TRUST_E_SUBJECT_FORM_UNKNOWN as u32;
 /// 署名値は正しいが、ルート証明書が信頼されていない（CERT_E_UNTRUSTEDROOT）。
 pub const CERT_E_UNTRUSTEDROOT: u32 = Foundation::CERT_E_UNTRUSTEDROOT as u32;
+/// 検証中にファイルを読めなかった（CRYPT_E_FILE_ERROR）。署名の有無は分からない。
+pub const CRYPT_E_FILE_ERROR: u32 = Foundation::CRYPT_E_FILE_ERROR as u32;
 /// ファイルの内容が署名時のダイジェストと一致しない（TRUST_E_BAD_DIGEST）。
 const TRUST_E_BAD_DIGEST: u32 = Foundation::TRUST_E_BAD_DIGEST as u32;
 /// 署名値が不正（NTE_BAD_SIGNATURE）。
@@ -55,9 +57,25 @@ impl SignatureReport {
             TRUST_E_SUBJECT_FORM_UNKNOWN => "UnsupportedFormat".into(),
             CERT_E_UNTRUSTEDROOT => "UntrustedRoot (0x800B0109)".into(),
             TRUST_E_BAD_DIGEST => "HashMismatch (0x80096010)".into(),
+            CRYPT_E_FILE_ERROR => "Unreadable (0x80092003)".into(),
             NTE_BAD_SIGNATURE => "BadSignature (0x80090006)".into(),
             s => format!("Invalid (0x{s:08X})"),
         }
+    }
+}
+
+/// 署名者（または副署者）の証明書チェーンの先頭＝本人の証明書。
+///
+/// # Safety
+/// `sgnr` は null か、状態を閉じる前の WinVerifyTrust が返した有効な署名者情報であること。
+unsafe fn leaf_of(sgnr: *const CRYPT_PROVIDER_SGNR) -> Option<Cert> {
+    unsafe {
+        let sgnr = sgnr.as_ref()?;
+        if sgnr.csCertChain == 0 {
+            return None;
+        }
+        let leaf = sgnr.pasCertChain.as_ref()?.pCert;
+        (!leaf.is_null()).then(|| Cert::duplicate(leaf))
     }
 }
 
@@ -86,7 +104,10 @@ pub fn inspect(path: &Path) -> Result<SignatureReport> {
         path: path.display().to_string(),
         status: hr,
         valid: hr == 0,
-        signed: hr != TRUST_E_NOSIGNATURE && hr != TRUST_E_SUBJECT_FORM_UNKNOWN,
+        signed: !matches!(
+            hr,
+            TRUST_E_NOSIGNATURE | TRUST_E_SUBJECT_FORM_UNKNOWN | CRYPT_E_FILE_ERROR
+        ),
         signer: None,
         signer_thumbprint: None,
         issuer: None,
@@ -98,24 +119,16 @@ pub fn inspect(path: &Path) -> Result<SignatureReport> {
         if !prov.is_null() {
             let sgnr = WTHelperGetProvSignerFromChain(prov, 0, 0, 0);
             if !sgnr.is_null() {
-                if (*sgnr).csCertChain > 0 && !(*sgnr).pasCertChain.is_null() {
-                    let leaf = (*(*sgnr).pasCertChain).pCert;
-                    if !leaf.is_null() {
-                        let c = Cert::duplicate(leaf);
-                        report.signer = Some(c.common_name());
-                        report.signer_thumbprint = Some(c.thumbprint());
-                        report.issuer = Some(c.issuer_common_name());
-                    }
+                if let Some(c) = leaf_of(sgnr) {
+                    report.signer = Some(c.common_name());
+                    report.signer_thumbprint = Some(c.thumbprint());
+                    report.issuer = Some(c.issuer_common_name());
                 }
                 if (*sgnr).csCounterSigners > 0 {
                     report.timestamped = true;
-                    let ts = WTHelperGetProvSignerFromChain(prov, 0, 1, 0);
-                    if !ts.is_null() && (*ts).csCertChain > 0 && !(*ts).pasCertChain.is_null() {
-                        let tsc = (*(*ts).pasCertChain).pCert;
-                        if !tsc.is_null() {
-                            report.timestamp_authority = Some(Cert::duplicate(tsc).common_name());
-                        }
-                    }
+                    report.timestamp_authority =
+                        leaf_of(WTHelperGetProvSignerFromChain(prov, 0, 1, 0))
+                            .map(|c| c.common_name());
                 }
             }
         }

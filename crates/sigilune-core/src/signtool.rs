@@ -3,6 +3,7 @@
 //! ファイル形式ごとの署名データ組立て（PE / MSI / MSIX / CAB / CAT / PowerShell など）は
 //! signtool と Windows の SIP に任せ、Sigilune はダイジェストへの署名だけを担う。
 
+use crate::session::{ENV_NO_LOGIN, LoginPolicy};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -71,6 +72,8 @@ pub struct SignOptions<'a> {
     pub timestamp_url: Option<&'a str>,
     pub description: Option<&'a str>,
     pub description_url: Option<&'a str>,
+    /// 署名中に dlib がセッションを取り直すとき、ログインを許すか。
+    pub login: LoginPolicy,
 }
 
 /// signtool sign を1回で実行する（複数ファイルをまとめる）。出力は呼出し元のコンソールへそのまま流す。
@@ -93,6 +96,11 @@ pub fn sign(opts: &SignOptions, files: &[PathBuf]) -> Result<()> {
     if let Some(u) = opts.description_url {
         cmd.args(["/du", u]);
     }
+    // dlib は signtool のプロセス内で動くため、ログインの可否は環境変数で伝える。
+    match opts.login {
+        LoginPolicy::CacheOnly => cmd.env(ENV_NO_LOGIN, "1"),
+        LoginPolicy::AllowLogin => cmd.env_remove(ENV_NO_LOGIN),
+    };
     cmd.args(files);
     let status = cmd
         .status()
@@ -104,4 +112,40 @@ pub fn sign(opts: &SignOptions, files: &[PathBuf]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_login_reaches_the_signtool_process() {
+        let dir = std::env::temp_dir().join(format!("sigilune-no-login-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // signtool の代わりに、ログイン禁止が伝わったときだけ成功するスクリプトを起動する。
+        let fake = dir.join("signtool.cmd");
+        std::fs::write(
+            &fake,
+            format!("@if \"%{ENV_NO_LOGIN}%\"==\"1\" (exit /b 0) else (exit /b 3)\r\n"),
+        )
+        .unwrap();
+        let run = |login| {
+            sign(
+                &SignOptions {
+                    signtool: &fake,
+                    dlib: Path::new("unused.dll"),
+                    metadata: None,
+                    timestamp_url: None,
+                    description: None,
+                    description_url: None,
+                    login,
+                },
+                &[PathBuf::from("unused.exe")],
+            )
+        };
+        let (no_login, allow) = (run(LoginPolicy::CacheOnly), run(LoginPolicy::AllowLogin));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(no_login.is_ok(), "{no_login:?}");
+        assert!(allow.unwrap_err().to_string().contains("exit code 3"));
+    }
 }

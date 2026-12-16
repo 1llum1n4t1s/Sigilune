@@ -12,6 +12,10 @@ pub trait DigestSigner: Send + Sync {
     fn certificate_der(&self) -> &[u8];
     /// SHA-256 ダイジェストに署名する。
     fn sign_sha256(&self, digest: &[u8; 32]) -> Result<Vec<u8>>;
+    /// まだ署名に使えるか。期限のある署名器は、失効が近ければ `false` を返す。
+    fn is_usable(&self) -> bool {
+        true
+    }
 }
 
 impl DigestSigner for Session {
@@ -20,6 +24,9 @@ impl DigestSigner for Session {
     }
     fn sign_sha256(&self, digest: &[u8; 32]) -> Result<Vec<u8>> {
         Session::sign_sha256(self, digest)
+    }
+    fn is_usable(&self) -> bool {
+        Session::is_usable(self)
     }
 }
 

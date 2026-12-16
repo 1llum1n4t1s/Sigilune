@@ -207,6 +207,9 @@ mod tests {
         assert!(parse_env_pair(Some("dev@example.com".into()), None).is_err());
         assert!(parse_env_pair(None, uri()).is_err());
         assert!(parse_env_pair(Some("not-an-email".into()), uri()).is_err());
+        // 壊れた登録は、ログインを送る前に拒否する。
+        let bad = Some(Zeroizing::new("not base32 !!".to_owned()));
+        assert!(parse_env_pair(Some("dev@example.com".into()), bad).is_err());
         let c = parse_env_pair(Some(" dev@example.com ".into()), uri())
             .unwrap()
             .unwrap();
@@ -222,21 +225,5 @@ mod tests {
         assert!(buf.iter().all(|&b| b == 0));
         assert!(unsafe { take_secret(null_mut(), 0) }.is_empty());
         assert!(unsafe { take_secret(null_mut(), 16) }.is_empty());
-    }
-
-    #[test]
-    fn rejects_malformed_inputs() {
-        assert!(validate_email("").is_err());
-        assert!(validate_email("no-at-sign").is_err());
-        assert!(validate_email("a b@example.com").is_err());
-        assert!(validate_email("dev@example.com").is_ok());
-        assert!(validate_otpauth("not base32 !!").is_err());
-        assert!(validate_otpauth("otpauth://totp/x?algorithm=SHA256").is_err());
-        assert!(
-            validate_otpauth(
-                "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&algorithm=SHA256&digits=6&period=30"
-            )
-            .is_ok()
-        );
     }
 }

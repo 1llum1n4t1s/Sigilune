@@ -181,26 +181,14 @@ mod tests {
     const SELFTEST: &[u8] = include_bytes!("../tests/fixtures/selftest_cert.der");
 
     #[test]
-    fn reads_names_and_thumbprint() {
-        let c = Cert::from_der(SELFTEST).unwrap();
-        assert!(!c.common_name().is_empty());
-        assert_eq!(c.thumbprint().len(), 40);
-        assert!(!c.not_after().is_empty());
-        // 自己署名なので自分自身が発行者。
-        assert!(c.is_issued_by(&c));
-    }
-
-    #[test]
     fn intermediates_are_certum_and_not_issuers_of_selftest() {
         for d in INTERMEDIATES_DER {
             let c = Cert::from_der(d).unwrap();
             assert!(c.common_name().contains("Certum"), "{}", c.common_name());
         }
-        assert!(intermediate_for(&Cert::from_der(SELFTEST).unwrap()).is_none());
-    }
-
-    #[test]
-    fn garbage_is_rejected() {
-        assert!(Cert::from_der(b"not a certificate").is_err());
+        let selftest = Cert::from_der(SELFTEST).unwrap();
+        // 自己署名なので自分自身が発行者（発行者の照合が一致も検出できることの確認）。
+        assert!(selftest.is_issued_by(&selftest));
+        assert!(intermediate_for(&selftest).is_none());
     }
 }

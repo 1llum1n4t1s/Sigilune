@@ -7,6 +7,7 @@
 
 #![cfg(windows)]
 
+use sigilune_core::session::LoginPolicy;
 use sigilune_core::signtool::{SignOptions, find_signtool, sign};
 use sigilune_core::verify::{CERT_E_UNTRUSTEDROOT, inspect};
 use std::path::{Path, PathBuf};
@@ -101,6 +102,7 @@ fn sign_and_check(dir: &Path, files: &[PathBuf]) {
             timestamp_url: None,
             description: None,
             description_url: None,
+            login: LoginPolicy::AllowLogin,
         },
         files,
     )
@@ -188,4 +190,83 @@ fn signs_msix() {
         .unwrap();
     assert!(status.success(), "makeappx failed");
     sign_and_check(&dir, &[msix]);
+}
+
+/// 署名した DLL は `FreeLibrary` されても外れない。
+///
+/// signtool はファイルごとに dlib を解放して読み込み直す。署名器が持つ通信スレッドより先に DLL が外れると、
+/// signtool が 0xC0000005 で落ちる。テスト鍵の署名器はスレッドを持たないため、落ちることではなく
+/// 「署名後に解放しても残る」ことを確かめる。
+#[test]
+fn dlib_stays_loaded_after_signing() {
+    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows_sys::Win32::Security::Cryptography::{
+        CALG_SHA_256, CERT_CONTEXT, CRYPT_INTEGER_BLOB, CertFreeCertificateContext, HCERTSTORE,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LoadLibraryW,
+    };
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapFree};
+    type SignEx = unsafe extern "system" fn(
+        *const CRYPT_INTEGER_BLOB,
+        u32,
+        *const u8,
+        u32,
+        *mut CRYPT_INTEGER_BLOB,
+        *mut *const CERT_CONTEXT,
+        HCERTSTORE,
+    ) -> i32;
+
+    let dir = work_dir("lifetime");
+    // 固定された DLL は本プロセスの終了まで使用中になるので、ビルド成果物ではなく複製を読み込む。
+    let dll = dir.join("sigilune_dlib_lifetime.dll");
+    std::fs::copy(dlib_path(), &dll).unwrap();
+    let path: Vec<u16> = dll
+        .to_str()
+        .unwrap()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: path は NUL 終端で、呼出し中有効。
+    let load = || -> HMODULE { unsafe { LoadLibraryW(path.as_ptr()) } };
+    let is_loaded = || unsafe { !GetModuleHandleW(path.as_ptr()).is_null() };
+
+    // 署名していなければ解放で外れる（この確認方法で、外れたことを検出できることの確認）。
+    let module = load();
+    assert!(!module.is_null(), "{}", std::io::Error::last_os_error());
+    assert_ne!(unsafe { FreeLibrary(module) }, 0);
+    assert!(!is_loaded(), "the dlib must unload before it has signed");
+
+    let module = load();
+    assert!(!module.is_null(), "{}", std::io::Error::last_os_error());
+    let mut json = std::fs::read(metadata(&dir)).unwrap();
+    let meta = CRYPT_INTEGER_BLOB {
+        cbData: json.len() as u32,
+        pbData: json.as_mut_ptr(),
+    };
+    let digest = [0x5Au8; 32];
+    let mut signature = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let mut cert: *const CERT_CONTEXT = std::ptr::null();
+    // SAFETY: PFN_AUTHENTICODE_DIGEST_SIGN_EX の契約どおりに呼び、受け取ったメモリと証明書を解放する。
+    unsafe {
+        let f = GetProcAddress(module, c"AuthenticodeDigestSignEx".as_ptr().cast()).unwrap();
+        let sign_ex: SignEx = std::mem::transmute(f);
+        let hr = sign_ex(
+            &meta,
+            CALG_SHA_256,
+            digest.as_ptr(),
+            32,
+            &mut signature,
+            &mut cert,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(hr, 0, "AuthenticodeDigestSignEx failed: 0x{hr:08X}");
+        HeapFree(GetProcessHeap(), 0, signature.pbData.cast());
+        CertFreeCertificateContext(cert);
+        assert_ne!(FreeLibrary(module), 0);
+    }
+    assert!(is_loaded(), "the dlib was unloaded after signing");
 }

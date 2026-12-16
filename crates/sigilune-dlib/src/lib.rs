@@ -11,7 +11,13 @@
 //!
 //! # メタデータ（`/dmdf <json>`、任意）
 //! - 省略時: Sigilune のセッション（キャッシュ→なければ資格情報で1回ログイン）で署名する。
+//!   環境変数 `SIGILUNE_NO_LOGIN=1`（`sigilune sign --no-login` が設定する）ではログインせず失敗する。
 //! - `{"local_key_pem": "...", "local_cert": "..."}`: テスト専用。ローカル鍵で署名する。
+//!
+//! # DLL の寿命
+//! signtool はファイルごとにこの DLL を `FreeLibrary` して読み込み直す。一方、クラウドとの通信に使う
+//! reqwest の blocking クライアントは常駐スレッドを持ち、DLL が外れると消えたコードを実行して
+//! signtool ごと落ちる（0xC0000005）。署名器を作る前に DLL をプロセス終了まで固定する。
 //!
 //! パニックは FFI 境界を越えさせず、E_FAIL として返す。失敗理由は signtool のコンソールへ出す。
 
@@ -23,13 +29,16 @@ use sigilune_core::cert::{Cert, intermediate_for};
 use sigilune_core::session::{self, LoginPolicy};
 use sigilune_core::signer::{DigestSigner, LocalKeySigner};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use windows_sys::Win32::Foundation::{
     E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, HANDLE, NTE_BAD_ALGID, S_OK,
 };
 use windows_sys::Win32::Security::Cryptography::{
     CALG_SHA_256, CERT_CONTEXT, CERT_STORE_ADD_USE_EXISTING, CRYPT_INTEGER_BLOB,
     CertAddCertificateContextToStore, HCERTSTORE,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
 };
 use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapAlloc};
 use windows_sys::core::HRESULT;
@@ -42,19 +51,40 @@ struct Metadata {
     local_cert: Option<std::path::PathBuf>,
 }
 
-/// signtool は複数ファイルを1プロセスで署名するため、プロセス内で署名器を使い回す。
+/// signtool は複数ファイルを1プロセスで署名するため、プロセス内で署名器を使い回す
+/// （DLL を固定しているので、ファイルをまたいで残る）。
 static SIGNER: Mutex<Option<Arc<dyn DigestSigner>>> = Mutex::new(None);
 
+/// この DLL をプロセス終了まで読み込んだままにする（`FreeLibrary` されても外れない）。
+fn pin_module() -> Result<()> {
+    let mut module = std::ptr::null_mut();
+    // SAFETY: この DLL 内の静的変数のアドレスから自分自身を指定する。出力先は有効なスタック変数。
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            (&raw const SIGNER).cast(),
+            &mut module,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("keeping sigilune_dlib.dll loaded (GetModuleHandleExW)");
+    }
+    Ok(())
+}
+
 fn signer(meta: &Metadata) -> Result<Arc<dyn DigestSigner>> {
-    let mut guard = SIGNER
-        .lock()
-        .map_err(|_| anyhow::anyhow!("signer lock poisoned"))?;
-    if let Some(s) = guard.as_ref() {
+    // 中身は作り終えた署名器だけなので、前のファイルの処理がパニックしていても続けて使える。
+    let mut guard = SIGNER.lock().unwrap_or_else(PoisonError::into_inner);
+    // 長い署名の途中で失効が近づいたら、使い回さずに取り直す。
+    if let Some(s) = guard.as_ref().filter(|s| s.is_usable()) {
         return Ok(s.clone());
     }
+    // 通信スレッドを作る前に固定する。固定できなければ、落ちるおそれがあるので署名しない。
+    pin_module()?;
     let s: Arc<dyn DigestSigner> = match (&meta.local_key_pem, &meta.local_cert) {
         (Some(k), Some(c)) => Arc::new(LocalKeySigner::from_files(k, c)?),
-        (None, None) => Arc::new(session::acquire(LoginPolicy::AllowLogin)?),
+        (None, None) => Arc::new(session::acquire(LoginPolicy::from_env())?),
         _ => bail!("local_key_pem and local_cert must be given together"),
     };
     *guard = Some(s.clone());

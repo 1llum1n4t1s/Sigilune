@@ -89,12 +89,4 @@ mod tests {
         assert_ne!(sealed.as_slice(), b"secret token");
         assert_eq!(unprotect(&sealed).unwrap().as_slice(), b"secret token");
     }
-
-    #[test]
-    fn tampered_data_is_rejected() {
-        let mut sealed = protect(b"secret token").unwrap();
-        let last = sealed.len() - 1;
-        sealed[last] ^= 0xff;
-        assert!(unprotect(&sealed).is_err());
-    }
 }

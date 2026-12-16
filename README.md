@@ -160,7 +160,7 @@ sigilune sign-manifest --application ".\publish\Application Files\MyAddIn_1_0_0_
 | `SIGILUNE_EMAIL` + `SIGILUNE_TOTP_URI` | Account e-mail and `otpauth://` URI for CI, used instead of Credential Manager. Set both or neither. On GitHub Actions, keep them as secrets of an Environment limited to your release tags. |
 | `SIGILUNE_SIGNTOOL` | Path to `signtool.exe` (default: newest Windows SDK). |
 | `SIGILUNE_DLIB` | Path to `sigilune_dlib.dll` (default: next to `sigilune.exe`). |
-| `SIGILUNE_CREDENTIAL` | Credential Manager entry name (default `Sigilune/Certum SimplySign`); use different names for several accounts. |
+| `SIGILUNE_CREDENTIAL` | Credential Manager entry name (default `Sigilune/Certum SimplySign`); use different names for several accounts, and give each account its own `SIGILUNE_HOME` too, because the cached session and the login record are kept per folder. |
 | `SIGILUNE_HOME` | Absolute folder for the session cache (default `%LOCALAPPDATA%\Sigilune`). |
 | `SIGILUNE_MANIFEST_TOOL` | Path to `sigilune-manifest.exe` (default: next to `sigilune.exe`). |
 

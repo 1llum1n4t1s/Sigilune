@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Threading.Tasks;
 
 namespace Sigilune.Manifest
 {
@@ -133,8 +134,10 @@ namespace Sigilune.Manifest
             };
             using (Process p = Process.Start(psi))
             {
+                // 片方だけを読み切ろうとすると、もう片方のパイプが満杯になったとき互いに待ち合って止まるため、並行して読む。
+                Task<string> stderrTask = p.StandardError.ReadToEndAsync();
                 string stdout = p.StandardOutput.ReadToEnd();
-                string stderr = p.StandardError.ReadToEnd();
+                string stderr = stderrTask.GetAwaiter().GetResult();
                 p.WaitForExit();
                 if (p.ExitCode != 0)
                 {

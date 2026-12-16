@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use ssign_core::card::Card;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, HANDLE, WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use zeroize::Zeroizing;
@@ -44,6 +44,20 @@ pub enum LoginPolicy {
     AllowLogin,
     /// キャッシュだけを使う（ネットワーク認証しない）。
     CacheOnly,
+}
+
+/// `sigilune sign --no-login` が signtool 経由で dlib へログイン禁止を伝える環境変数（値は `1`）。
+pub const ENV_NO_LOGIN: &str = "SIGILUNE_NO_LOGIN";
+
+impl LoginPolicy {
+    /// 環境変数から決める（dlib 用）。指定がなければログインを許す。
+    pub fn from_env() -> Self {
+        if std::env::var_os(ENV_NO_LOGIN).is_some_and(|v| v == "1") {
+            Self::CacheOnly
+        } else {
+            Self::AllowLogin
+        }
+    }
 }
 
 /// 有効な署名セッション。
@@ -84,6 +98,16 @@ pub struct CacheStatus {
     pub usable: bool,
 }
 
+/// 失効時刻 `expires_at` までの残り秒数（失効済みなら 0）。
+fn seconds_until(expires_at: u64) -> u64 {
+    expires_at.saturating_sub(now())
+}
+
+/// 署名に使ってよい残り時間か。キャッシュの採用・状態表示・署名器の使い回しで同じ基準を使う。
+fn is_enough(seconds_left: u64) -> bool {
+    seconds_left > MIN_REMAINING_SECS
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -106,7 +130,12 @@ impl Session {
 
     /// 失効までの残り秒数（失効済みなら 0）。
     pub fn seconds_left(&self) -> u64 {
-        self.expires_at.saturating_sub(now())
+        seconds_until(self.expires_at)
+    }
+
+    /// 署名に使ってよい残り時間があるか（キャッシュを使うときと同じ基準）。
+    pub fn is_usable(&self) -> bool {
+        is_enough(self.seconds_left())
     }
 
     /// クラウド HSM に SHA-256 ダイジェストの署名を依頼し、RSA PKCS#1 v1.5 署名（big-endian）を返す。
@@ -146,19 +175,24 @@ impl Session {
     }
 }
 
-/// セッションを取得する。
-pub fn acquire(policy: LoginPolicy) -> Result<Session> {
-    let _lock = NamedMutex::acquire(
+/// キャッシュと TOTP 時間枠の記録を守る排他を取る（返り値を手放すまで有効）。
+fn lock() -> Result<NamedMutex> {
+    NamedMutex::acquire(
         &format!("Local\\Sigilune.Session.{}", paths::instance_tag()?),
         LOCK_TIMEOUT,
-    )?;
+    )
+}
+
+/// セッションを取得する。
+pub fn acquire(policy: LoginPolicy) -> Result<Session> {
+    let _lock = lock()?;
     let cred = credential::load()?;
 
     if let Some(doc) = read_cache()? {
         let same_account = cred
             .as_ref()
             .is_none_or(|c| c.email.eq_ignore_ascii_case(&doc.email));
-        if same_account && doc.expires_at > now() + MIN_REMAINING_SECS {
+        if same_account && is_enough(seconds_until(doc.expires_at)) {
             return Session::from_cache(doc);
         }
     }
@@ -197,18 +231,21 @@ pub fn acquire(policy: LoginPolicy) -> Result<Session> {
 /// キャッシュの状態（ネットワークなし）。
 pub fn cache_status() -> Result<Option<CacheStatus>> {
     Ok(read_cache()?.map(|d| {
-        let left = d.expires_at.saturating_sub(now());
+        let left = seconds_until(d.expires_at);
         CacheStatus {
             email: d.email,
             expires_at: d.expires_at,
             seconds_left: left,
-            usable: left > MIN_REMAINING_SECS,
+            usable: is_enough(left),
         }
     }))
 }
 
 /// キャッシュを削除する（サーバー側のトークン失効はしない）。
+///
+/// 進行中のログインが削除の後にキャッシュを書き戻さないよう、ログインと同じ排他の中で消す。
 pub fn clear_cache() -> Result<bool> {
+    let _lock = lock()?;
     let path = paths::session_file()?;
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(true),
@@ -233,13 +270,28 @@ fn read_cache() -> Result<Option<CacheDoc>> {
         .filter(|d| d.v == 1))
 }
 
+/// 最後に使った TOTP の時間枠の記録を読む。ファイルがなければ初回として扱う。
+///
+/// 読めない・壊れている記録を「未使用」とみなすと、使用済みの枠を再び使うおそれがあるため失敗にする。
+fn read_state(path: &std::path::Path) -> Result<StateDoc> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StateDoc::default()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "the record of the last used TOTP window ({}) is damaged; wait a minute, then delete \
+             that file and retry",
+            path.display()
+        )
+    })
+}
+
 /// 未使用で、残り時間が十分な TOTP の時間枠を待って返す。使う枠は先に記録する。
 fn wait_for_fresh_totp_window() -> Result<u64> {
     let state_path = paths::state_file()?;
-    let mut state: StateDoc = std::fs::read(&state_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut state = read_state(&state_path)?;
     loop {
         match next_window(now(), state.last_otp_step) {
             Window::Use(step) => {
@@ -312,6 +364,11 @@ impl NamedMutex {
             match WaitForSingleObject(h, timeout.as_millis() as u32) {
                 // 前の所有者が異常終了していても、キャッシュは原子的に書いているので続行できる。
                 WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(h)),
+                WAIT_FAILED => {
+                    let err = GetLastError();
+                    CloseHandle(h);
+                    bail!("waiting for the Sigilune login lock failed (0x{err:08X})")
+                }
                 _ => {
                     CloseHandle(h);
                     bail!("another Sigilune login did not finish in time")
