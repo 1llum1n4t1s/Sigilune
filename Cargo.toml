@@ -18,7 +18,7 @@ repository = "https://github.com/1llum1n4t1s/Sigilune"
 [workspace.dependencies]
 sigilune-core = { path = "crates/sigilune-core" }
 # クラウド側の非公式プロトコル実装。挙動の変化を避けるため完全一致で固定する。
-ssign-core = "=0.1.8"
+ssign-core = "=0.1.9"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
