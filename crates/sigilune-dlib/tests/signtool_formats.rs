@@ -3,7 +3,7 @@
 //! テスト用のローカル鍵（ssign の自己署名テスト証明書）で、複数の形式に実際の signtool で署名し、
 //! WinVerifyTrust が「署名値は正しく、ルートが信頼されていないだけ」（0x800B0109）と判定することを確かめる。
 //! これにより、ダイジェストの受け渡し・署名のバイト順・メモリ所有権・証明書の返却を検証する。
-//! Windows SDK（signtool / makeappx）がない環境ではスキップする。
+//! Windows SDK（signtool / makeappx）がない環境ではスキップする。CI（環境変数 `CI` あり）では失敗にする。
 
 #![cfg(windows)]
 
@@ -85,10 +85,19 @@ fn metadata(dir: &Path) -> PathBuf {
     path
 }
 
+/// SDK のツールが無いときの扱い。CI では、検証が抜けたまま成功にならないよう失敗させる。
+fn skip_without(tool: &str) {
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "{tool} not found: the Windows SDK is required in CI"
+    );
+    eprintln!("skipped: {tool} not found");
+}
+
 /// テスト鍵で署名し、署名値が検証を通る（ルート不信頼だけが残る）ことを確認する。
 fn sign_and_check(dir: &Path, files: &[PathBuf]) {
     let Ok(tool) = find_signtool() else {
-        eprintln!("skipped: signtool not found");
+        skip_without("signtool");
         return;
     };
     let dlib = dlib_path();
@@ -103,6 +112,7 @@ fn sign_and_check(dir: &Path, files: &[PathBuf]) {
             description: None,
             description_url: None,
             login: LoginPolicy::AllowLogin,
+            stdout_to_stderr: false,
         },
         files,
     )
@@ -140,10 +150,13 @@ fn signs_pe_msi_and_powershell() {
 
 #[test]
 fn signs_msix() {
-    let Ok(tool) = find_signtool() else { return };
+    let Ok(tool) = find_signtool() else {
+        skip_without("signtool");
+        return;
+    };
     let makeappx = tool.with_file_name("makeappx.exe");
     if !makeappx.is_file() {
-        eprintln!("skipped: makeappx not found");
+        skip_without("makeappx");
         return;
     }
     let dir = work_dir("msix");

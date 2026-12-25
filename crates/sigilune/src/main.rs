@@ -377,13 +377,14 @@ fn login(json: bool) -> Result<()> {
 
 fn status(json: bool) -> Result<()> {
     let cred = credential::load()?;
+    let invalid = cred.as_ref().and_then(|c| credential::validate(c).err());
     let cache = session::cache_status()?;
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "credential_target": credential::target(),
-                "registered": cred.is_some(),
+                "registered": cred.is_some() && invalid.is_none(),
                 "email": cred.as_ref().map(|c| c.email.clone()),
                 "source": cred.as_ref().map(|c| if c.from_env { "environment" } else { "credential_manager" }),
                 "session": cache,
@@ -400,6 +401,9 @@ fn status(json: bool) -> Result<()> {
         ),
         Some(c) => println!("Registration: {} ({})", c.email, credential::target()),
         None => println!("Registration: none (run `sigilune setup`)"),
+    }
+    if let Some(e) = &invalid {
+        println!("Registration is not usable: {e} (run `sigilune setup` again)");
     }
     match &cache {
         Some(s) if s.usable => println!(
@@ -549,6 +553,8 @@ fn sign(a: SignArgs) -> Result<()> {
             description: a.description.as_deref(),
             description_url: a.description_url.as_deref(),
             login,
+            // `--json` の標準出力は JSON だけにする。
+            stdout_to_stderr: a.json.json,
         },
         &files,
     )?;
@@ -648,7 +654,7 @@ fn cert(out: Option<PathBuf>, intermediate_out: Option<PathBuf>, json: bool) -> 
         println!("Issuer:     {}", c.issuer_common_name());
         println!("Thumbprint: {}", c.thumbprint());
         println!("Expires:    {} UTC", c.not_after());
-        if let Some(path) = out {
+        for path in [out, intermediate_out].iter().flatten() {
             println!("Wrote {}", path.display());
         }
     }

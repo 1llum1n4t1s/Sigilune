@@ -7,7 +7,7 @@ signtool はマニフェストの XML 署名を作れないため、MSBuild の 
 1. `sigilune sign-manifest` がセッションを得て、署名者証明書と発行元の中間証明書（同梱 DER から発行者一致で選ぶ）を一時フォルダーへ書き出す。補助ツールが同じセッションを使えるよう、起動前にミューテックスを手放す。
 2. `sigilune-manifest.exe sign --sigilune <sigilune.exe> --cert ... --intermediate ... [--application <app>] <files>` を起動する。
 3. 補助ツールは公開鍵だけを持つ `DelegatingRsa` を使い、mansign2 と同じ順序（既存署名の除去 → publicKeyToken 置換 → publisherIdentity 挿入 → Authenticode ライセンス署名 + RFC 3161 タイムスタンプ → 強名署名）で XML を組み立てる。RSA 署名が必要になるたびに `sigilune sign-hash --no-login <hex>` を呼び、返った署名を公開鍵で検証してから使う。
-4. `--application` があれば先にアプリケーション マニフェストへ署名し、配置マニフェスト内の参照（size・DigestValue・publicKeyToken）を更新してから配置マニフェストへ署名する。
+4. `--application` があれば先にアプリケーション マニフェストへ署名し、配置マニフェスト内の参照（size・DigestValue・publicKeyToken）を更新してから配置マニフェストへ署名する。途中で失敗したときに署名前後のファイルが混ざらないよう、書き込めることを署名の前に確かめ、全件の署名が済んでから書き込む（ディスク不足など、書込み自体の失敗では混ざり得る）。
 5. `verify` で検証する。System.Deployment の `SignedCmiManifest2.Verify` は成功時も TRUST_E_FAIL を残し、タイムスタンプ時刻を返さず、信頼された発行元ストアへの登録を前提にするため、同じ内部処理（強名署名・ライセンス署名・証明書・失効・タイムスタンプ・publisherIdentity）をリフレクションで個別に呼ぶ。信頼された発行元ストアへの登録は情報として表示するだけで合否に含めない。
 
 - 公開鍵トークン・発行者鍵ハッシュは .NET Framework の `clr.dll` 内部関数でしか計算できないため、補助ツールは net48 を対象にする（Windows 10 1903 以降は標準搭載）。

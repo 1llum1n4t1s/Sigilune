@@ -105,9 +105,11 @@ namespace Sigilune.Manifest
             X509Certificate2 signingCertificate = (X509Certificate2)Invoke(manifestType, manifest, "GetSigningCertificate", certArgs);
             X509Certificate2Collection intermediates = (X509Certificate2Collection)certArgs[2] ?? new X509Certificate2Collection();
 
+            // ストアがまだ無いユーザーでは OpenExistingOnly だと例外になり、正しい署名まで不合格になる。
+            // ReadOnly だけなら、無いストアは作られず空として開く。
             using (X509Store disallowed = new X509Store(StoreName.Disallowed, StoreLocation.CurrentUser))
             {
-                disallowed.Open(OpenFlags.OpenExistingOnly | OpenFlags.ReadOnly);
+                disallowed.Open(OpenFlags.ReadOnly);
                 if (disallowed.Certificates.Contains(signingCertificate))
                 {
                     throw new CryptographicException("the signing certificate is in the Untrusted Certificates (Disallowed) store");
@@ -161,7 +163,7 @@ namespace Sigilune.Manifest
 
             using (X509Store trusted = new X509Store(StoreName.TrustedPublisher, StoreLocation.CurrentUser))
             {
-                trusted.Open(OpenFlags.OpenExistingOnly | OpenFlags.ReadOnly);
+                trusted.Open(OpenFlags.ReadOnly);
                 r.InTrustedPublishers = trusted.Certificates.Contains(signingCertificate);
             }
 

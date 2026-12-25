@@ -81,6 +81,12 @@ fn validate_otpauth(otpauth: &str) -> Result<()> {
         })
 }
 
+/// 登録がログインに使える形か確認する（他のツールが同じ名前で作った空の資格情報などを見分ける）。
+pub fn validate(credential: &StoredCredential) -> Result<()> {
+    validate_email(&credential.email)?;
+    validate_otpauth(&credential.otpauth)
+}
+
 /// メールの最低限の形式確認（空・空白・@ なしを拒否する）。
 fn validate_email(email: &str) -> Result<()> {
     let e = email.trim();

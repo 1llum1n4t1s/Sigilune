@@ -201,6 +201,9 @@ pub fn acquire(policy: LoginPolicy) -> Result<Session> {
         bail!("no valid Sigilune session is cached (run `sigilune login`)");
     }
     let cred = cred.context("no Certum account is registered (run `sigilune setup`)")?;
+    // 必ず失敗するログインを送って TOTP の時間枠を使わないよう、`status` と同じ基準で先に確かめる。
+    credential::validate(&cred)
+        .context("the stored registration is invalid (run `sigilune setup` again)")?;
     let totp = ssign_core::otp::Totp::parse(cred.otpauth.trim()).map_err(|_| {
         anyhow::anyhow!("the stored TOTP registration is invalid (run `sigilune setup` again)")
     })?;

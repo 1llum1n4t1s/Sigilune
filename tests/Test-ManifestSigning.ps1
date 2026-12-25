@@ -4,7 +4,8 @@
 # RSA PKCS#1 v1.5 は決定的なので、タイムスタンプを付けなければ同一になる。Certum のクラウドには接続しない。
 #   1. アプリケーション マニフェストの署名
 #   2. 配置マニフェストの参照更新（サイズ・ダイジェスト・公開鍵トークン）と署名（mage -Update と比べる）
-#   3. .NET Framework の ClickOnce 検証で合格し、改ざんすると不合格になること
+#   3. 途中の1件で失敗したら、どのファイルも書き換えないこと
+#   4. .NET Framework の ClickOnce 検証で合格し、改ざんすると不合格になること
 #
 # 使い方: pwsh -File tests/Test-ManifestSigning.ps1 -Tool <sigilune-manifest.exe> -WorkDirectory <空または未作成の絶対パス>
 # 作業フォルダーは削除しない（CI ではランナーと一緒に消える。ローカルでは各自で片付ける）。
@@ -117,11 +118,36 @@ try {
         if ($want -cne $got) { throw "[reference] $name differs from mage -Update: $got (want $want)" }
     }
     Write-Host 'PASS [reference] size, digest and publicKeyToken match mage -Update'
+
+    # 3. 参照の更新・署名の途中で失敗したら、先に署名した分も含めて元のまま残ること。
+    $atomicDir = Join-Path $root 'atomic'
+    New-Item -ItemType Directory -Force -Path $atomicDir | Out-Null
+    Copy-Item -Path (Join-Path $template 'Sample.*') -Destination $atomicDir
+    $app = Join-Path $atomicDir 'Sample.exe.manifest'
+    $deployment = Join-Path $atomicDir 'Sample.application'
+    $broken = Join-Path $atomicDir 'broken.application'
+    Set-Content -LiteralPath $broken -Value '<assembly' -NoNewline
+    function Assert-FailsUnchanged([string]$Case, [string]$FailedFile, [string[]]$Files) {
+        $output = & $Tool sign --test-pfx $pfx --no-timestamp --application $app @Files 2>&1 | Out-String -Width 4096
+        if ($LASTEXITCODE -eq 0) { throw "[atomic] ${Case}: signing succeeded" }
+        if (-not $output.Contains("Failed: $FailedFile")) { throw "[atomic] ${Case}: the failed file is not reported: $output" }
+        foreach ($name in 'Sample.exe.manifest', 'Sample.application') {
+            if ((Get-FileHash -LiteralPath (Join-Path $atomicDir $name)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $template $name)).Hash) { throw "[atomic] ${Case}: $name was changed although signing failed" }
+        }
+    }
+    Assert-FailsUnchanged 'broken manifest' $broken @($deployment, $broken)
+    Set-ItemProperty -LiteralPath $deployment -Name IsReadOnly -Value $true
+    try { Assert-FailsUnchanged 'read-only manifest' $deployment @($deployment) } finally { Set-ItemProperty -LiteralPath $deployment -Name IsReadOnly -Value $false }
+    # 事前確認を通る隠しファイルは、書込みでも失敗しないこと。
+    (Get-Item -LiteralPath $deployment).Attributes = 'Hidden'
+    Invoke-Checked 'sigilune-manifest sign (hidden file)' { & $Tool sign --test-pfx $pfx --no-timestamp --application $app $deployment }
+    Assert-SameFile (Join-Path $oursDir 'Sample.application') $deployment 'hidden deployment manifest'
+    Write-Host 'PASS [atomic] a failure leaves every manifest unchanged'
 } finally {
     Remove-Item Env:SIGILUNE_TEST_PFX_PASSWORD -ErrorAction SilentlyContinue
 }
 
-# 3. ClickOnce の検証（自己署名なのでチェーンの信頼とタイムスタンプは問わない）。
+# 4. ClickOnce の検証（自己署名なのでチェーンの信頼とタイムスタンプは問わない）。
 Invoke-Checked 'sigilune-manifest verify' {
     & $Tool verify --allow-no-timestamp --allow-untrusted-chain --no-revocation --signer 'Sigilune Manifest Test' (Join-Path $oursDir 'Sample.exe.manifest') (Join-Path $oursDir 'Sample.application')
 }

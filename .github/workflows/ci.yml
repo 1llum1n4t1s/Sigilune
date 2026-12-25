@@ -3,10 +3,13 @@ name: CI
 # クラウド署名は本人の TOTP と端末が必要なため CI では行わない。
 # CI ではテスト用ローカル鍵で signtool /dlib の結合テスト（exe / msi / ps1 / msix）と、
 # ClickOnce / VSTO マニフェスト署名の mage.exe との比較テストまで確認する。
+# 文書だけの変更では検証結果が変わらないため起動しない（必要なら workflow_dispatch で実行する）。
 on:
   push:
     branches: [main]
+    paths-ignore: ['**/*.md']
   pull_request:
+    paths-ignore: ['**/*.md']
   workflow_dispatch:
 
 permissions:

@@ -74,9 +74,12 @@ pub struct SignOptions<'a> {
     pub description_url: Option<&'a str>,
     /// 署名中に dlib がセッションを取り直すとき、ログインを許すか。
     pub login: LoginPolicy,
+    /// signtool の標準出力を標準エラーへ回す（呼出し元が標準出力へ JSON だけを出すとき）。
+    pub stdout_to_stderr: bool,
 }
 
-/// signtool sign を1回で実行する（複数ファイルをまとめる）。出力は呼出し元のコンソールへそのまま流す。
+/// signtool sign を1回で実行する（複数ファイルをまとめる）。出力は呼出し元のコンソールへそのまま流す
+/// （`stdout_to_stderr` なら標準エラーへまとめる）。
 pub fn sign(opts: &SignOptions, files: &[PathBuf]) -> Result<()> {
     if files.is_empty() {
         bail!("no files to sign");
@@ -102,6 +105,9 @@ pub fn sign(opts: &SignOptions, files: &[PathBuf]) -> Result<()> {
         LoginPolicy::AllowLogin => cmd.env_remove(ENV_NO_LOGIN),
     };
     cmd.args(files);
+    if opts.stdout_to_stderr {
+        cmd.stdout(std::io::stderr());
+    }
     let status = cmd
         .status()
         .with_context(|| format!("starting {}", opts.signtool.display()))?;
@@ -139,6 +145,7 @@ mod tests {
                     description: None,
                     description_url: None,
                     login,
+                    stdout_to_stderr: false,
                 },
                 &[PathBuf::from("unused.exe")],
             )

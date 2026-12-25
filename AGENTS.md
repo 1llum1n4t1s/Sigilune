@@ -24,7 +24,7 @@ pwsh -File tests/Test-Install.ps1 -WorkDirectory <空の作業フォルダー>
 ```
 
 - toolchain は `rust-toolchain.toml` で固定する。
-- 結合テストは Windows SDK の `signtool.exe` / `makeappx.exe` を使い、なければスキップする。
+- 結合テストは Windows SDK の `signtool.exe` / `makeappx.exe` を使い、なければスキップする（環境変数 `CI` があるときは失敗にする）。`.md` だけの変更では CI は起動しない。
 - Git Bash から signtool を直接呼ぶときは `MSYS2_ARG_CONV_EXCL='*'` を付ける（`/fd` などがパスに変換されるため）。
 
 ## 実署名での確認（本番アカウント）

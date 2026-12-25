@@ -17,8 +17,12 @@ on:
 permissions:
   contents: read
 
+# 版が違う配信も1本ずつ進める。並列にすると、同じ TOTP 時間枠の再利用で片方のログインが拒否され、
+# 遅れて終わった古い版が latest.json を後退させるおそれもある（版の比較はアップロード前に行うため）。
+# 待機中の版が次の起動で取り消されないよう、queue: max で順番に待たせる（既定では待機できるのは1件だけ）。
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
+  queue: max
   cancel-in-progress: false
 
 jobs:

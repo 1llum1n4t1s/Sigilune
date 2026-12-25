@@ -121,6 +121,37 @@ function Add-ToUserPath([string]$Dir) {
     return $true
 }
 
+# Returns $Dir as an absolute file system path. Values that would silently mean another place are rejected:
+# an empty value and a bare drive ("C:") resolve to the current folder, whose files would be overwritten, and
+# %VAR% is a literal folder name here but is expanded by Windows in PATH. Tests load this function from this file.
+function Resolve-InstallDir([string]$Dir) {
+    if ([string]::IsNullOrWhiteSpace($Dir)) { throw 'InstallDir must not be empty.' }
+    if ($Dir -match '%[^%\\/]+%' -or [Environment]::ExpandEnvironmentVariables($Dir) -cne $Dir) { throw 'InstallDir must not contain %VAR% references; pass the expanded path.' }
+    if ($Dir -match '^\s*[A-Za-z]:\s*$') { throw 'InstallDir must name a folder, not only a drive.' }
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dir)
+    if ($full -notmatch '^(?:[A-Za-z]:[\\/]|[\\/]{2})') { throw 'InstallDir must be a file system path.' }
+    return $full
+}
+
+# The helper's .config is not Authenticode-signed, and .NET Framework acts on what it says (assembly redirects,
+# code bases, AppDomain managers). Accept only the runtime-version element that Sigilune ships.
+function Test-ManifestToolConfig([string]$Path) {
+    $settings = New-Object System.Xml.XmlReaderSettings
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    try {
+        # Opened as a stream: Create(string) takes a URI, in which characters such as # and % are special.
+        $stream = [IO.File]::OpenRead($Path)
+        try {
+            $reader = [System.Xml.XmlReader]::Create($stream, $settings)
+            while ($reader.Read()) {
+                if ($reader.NodeType -eq [System.Xml.XmlNodeType]::Element -and @('configuration', 'startup', 'supportedRuntime') -cnotcontains $reader.Name) { return $false }
+            }
+        } finally { $stream.Dispose() }
+    } catch { return $false }
+    return $true
+}
+
 if ([Environment]::OSVersion.Platform -ne 'Win32NT') { throw 'Sigilune runs on Windows only.' }
 if (-not [Environment]::Is64BitOperatingSystem) { throw 'Sigilune requires 64-bit Windows.' }
 if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {
@@ -128,6 +159,8 @@ if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 
 }
 # Windows PowerShell 5.1 may default to TLS 1.0, so enable TLS 1.2.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+$InstallDir = Resolve-InstallDir $InstallDir
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ('sigilune-install-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
@@ -180,6 +213,10 @@ try {
         $sig = Get-AuthenticodeSignature -LiteralPath $file
         $signer = if ($sig.SignerCertificate) { $sig.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) } else { '' }
         if ($sig.Status -ne 'Valid' -or $signer -cne $ExpectedSigner) { throw "Untrusted signature on ${name}: status $($sig.Status), signer '$signer'." }
+    }
+    foreach ($name in $OptionalFiles) {
+        $file = Join-Path $extract $name
+        if ((Test-Path -LiteralPath $file) -and -not (Test-ManifestToolConfig $file)) { throw "Unexpected settings in $name." }
     }
     Write-Step "Signature OK ($ExpectedSigner)"
 

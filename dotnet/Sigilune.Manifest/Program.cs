@@ -153,19 +153,39 @@ Normally run through `sigilune sign-manifest` / `sigilune verify-manifest`.";
                         manifestSigner.ExtraCertificates.Add(new X509Certificate2(File.ReadAllBytes(path)));
                     }
 
+                    // 書き込めないファイルは、クラウドで署名する前に見つける。
+                    foreach (string path in application == null ? files : files.Concat(new[] { application }))
+                    {
+                        ForFile(path, () => OpenForWrite(path, FileMode.Open).Dispose());
+                    }
+
+                    // 途中で失敗しても署名前と署名後のファイルが混ざらないよう、全件の署名が済んでから書き込む。
+                    List<KeyValuePair<string, byte[]>> signed = new List<KeyValuePair<string, byte[]>>();
+                    byte[] applicationContent = null;
                     if (application != null)
                     {
-                        SignFile(application, manifestSigner, timestampUrl);
+                        ForFile(application, () => applicationContent = SignDocument(LoadManifest(application), manifestSigner, timestampUrl));
+                        signed.Add(new KeyValuePair<string, byte[]>(application, applicationContent));
                     }
 
                     foreach (string file in files)
                     {
-                        if (application != null)
+                        ForFile(file, () =>
                         {
-                            UpdateReference(file, application);
-                        }
+                            XmlDocument doc = LoadManifest(file);
+                            if (application != null)
+                            {
+                                UpdateReference(doc, file, application, applicationContent);
+                            }
 
-                        SignFile(file, manifestSigner, timestampUrl);
+                            signed.Add(new KeyValuePair<string, byte[]>(file, SignDocument(doc, manifestSigner, timestampUrl)));
+                        });
+                    }
+
+                    foreach (KeyValuePair<string, byte[]> item in signed)
+                    {
+                        ForFile(item.Key, () => WriteManifest(item.Key, item.Value));
+                        Console.WriteLine($"Signed {Path.GetFullPath(item.Key)}");
                     }
                 }
             }
@@ -177,28 +197,64 @@ Normally run through `sigilune sign-manifest` / `sigilune verify-manifest`.";
             return 0;
         }
 
-        /// <summary>MSBuild の SecurityUtilities.SignFile と同じ読み書きで署名する（空白保持・宣言の符号化で保存）。</summary>
-        private static void SignFile(string path, CmiManifestSigner2 signer, string timestampUrl)
+        /// <summary>
+        /// 既存のファイルを書込み用に開く。事前確認と実際の書込みで、開ける条件を揃える
+        /// （File.WriteAllBytes の FileMode.Create は、隠し属性・システム属性のファイルでだけ失敗する）。
+        /// </summary>
+        private static FileStream OpenForWrite(string path, FileMode mode) =>
+            File.Open(path, mode, FileAccess.Write, FileShare.Read);
+
+        private static void WriteManifest(string path, byte[] content)
         {
-            XmlDocument doc = LoadManifest(path);
+            using (FileStream stream = OpenForWrite(path, FileMode.Truncate))
+            {
+                stream.Write(content, 0, content.Length);
+            }
+        }
+
+        /// <summary>1ファイル分の処理。例外の文言にはパスが無いことがあるため、失敗したファイルを標準エラーへ出す。</summary>
+        private static void ForFile(string path, Action action)
+        {
+            try
+            {
+                action();
+            }
+            catch
+            {
+                Console.Error.WriteLine($"Failed: {Path.GetFullPath(path)}");
+                throw;
+            }
+        }
+
+        /// <summary>MSBuild の SecurityUtilities.SignFile と同じ形式で署名し、保存する内容を返す（空白保持・宣言の符号化）。</summary>
+        private static byte[] SignDocument(XmlDocument doc, CmiManifestSigner2 signer, string timestampUrl)
+        {
             new SignedCmiManifest2(doc).Sign(signer, timestampUrl);
-            SaveManifest(doc, path);
-            Console.WriteLine($"Signed {Path.GetFullPath(path)}");
+            return SaveManifest(doc);
         }
 
         /// <summary>
-        /// 保存する（宣言どおり UTF-8 BOM 付き）。改行は読み込んだときの形をそのまま書き戻す（mage.exe と同じ）。
+        /// 保存する内容を作る（宣言どおり UTF-8 BOM 付き）。改行は読み込んだときの形をそのまま書き戻す（mage.exe と同じ）。
         /// </summary>
-        private static void SaveManifest(XmlDocument doc, string path) => doc.Save(path);
+        private static byte[] SaveManifest(XmlDocument doc)
+        {
+            using (MemoryStream stream = new MemoryStream())
+            {
+                doc.Save(stream);
+                return stream.ToArray();
+            }
+        }
 
         /// <summary>
         /// 読み込む。mage.exe と同じく改行を正規化しない読み込み（XmlTextReader）にして、署名以外の部分を
         /// 元のファイルと同じバイト列のまま保つ。署名値は正規化（Exc-C14N）後の内容で決まるため改行の形式には左右されない。
         /// </summary>
-        private static XmlDocument LoadManifest(string path)
+        private static XmlDocument LoadManifest(string path) => LoadManifest(File.ReadAllBytes(path));
+
+        private static XmlDocument LoadManifest(byte[] content)
         {
             XmlDocument doc = new XmlDocument { PreserveWhitespace = true, XmlResolver = null };
-            using (XmlTextReader reader = new XmlTextReader(path) { DtdProcessing = DtdProcessing.Ignore, XmlResolver = null })
+            using (XmlTextReader reader = new XmlTextReader(new MemoryStream(content)) { DtdProcessing = DtdProcessing.Ignore, XmlResolver = null })
             {
                 doc.Load(reader);
             }
@@ -216,18 +272,21 @@ Normally run through `sigilune sign-manifest` / `sigilune verify-manifest`.";
             }
 
             string deployment = q.Dequeue();
-            UpdateReference(deployment, q.Dequeue());
+            string application = q.Dequeue();
+            XmlDocument doc = LoadManifest(deployment);
+            UpdateReference(doc, deployment, application, File.ReadAllBytes(application));
+            WriteManifest(deployment, SaveManifest(doc));
+            Console.WriteLine($"Updated the reference to {Path.GetFileName(application)} in {Path.GetFullPath(deployment)}");
             return 0;
         }
 
         /// <summary>
         /// 配置マニフェスト（.vsto / .application）が参照するアプリケーション マニフェストの
-        /// サイズ・ダイジェスト・公開鍵トークンを、署名後のファイルに合わせて更新する。
+        /// サイズ・ダイジェスト・公開鍵トークンを、署名後のファイルに合わせて更新する（保存は呼出し元が行う）。
         /// アプリケーション マニフェストを署名すると内容と publicKeyToken が変わるため、署名後・配置マニフェストの署名前に呼ぶ。
         /// </summary>
-        private static void UpdateReference(string deploymentPath, string applicationPath)
+        private static void UpdateReference(XmlDocument doc, string deploymentPath, string applicationPath, byte[] content)
         {
-            XmlDocument doc = LoadManifest(deploymentPath);
             string appName = Path.GetFileName(applicationPath);
             List<XmlElement> refs = doc.SelectNodes("/*[local-name()='assembly']/*[local-name()='dependency']/*[local-name()='dependentAssembly']")
                 .Cast<XmlElement>()
@@ -239,7 +298,6 @@ Normally run through `sigilune sign-manifest` / `sigilune verify-manifest`.";
             }
 
             XmlElement reference = refs[0];
-            byte[] content = File.ReadAllBytes(applicationPath);
             reference.SetAttribute("size", content.LongLength.ToString(System.Globalization.CultureInfo.InvariantCulture));
 
             XmlElement digestMethod = reference.SelectSingleNode("*[local-name()='hash']/*[local-name()='DigestMethod']") as XmlElement;
@@ -274,7 +332,7 @@ Normally run through `sigilune sign-manifest` / `sigilune verify-manifest`.";
 
             // 参照側の assemblyIdentity を、署名で確定した公開鍵トークンに合わせる。他の識別属性は一致を確認する。
             XmlElement referencedIdentity = reference.SelectSingleNode("*[local-name()='assemblyIdentity']") as XmlElement;
-            XmlElement appIdentity = LoadManifest(applicationPath).SelectSingleNode("/*[local-name()='assembly']/*[local-name()='assemblyIdentity']") as XmlElement;
+            XmlElement appIdentity = LoadManifest(content).SelectSingleNode("/*[local-name()='assembly']/*[local-name()='assemblyIdentity']") as XmlElement;
             if (referencedIdentity == null || appIdentity == null)
             {
                 throw new InvalidOperationException("assemblyIdentity is missing in the deployment reference or the application manifest");
@@ -289,8 +347,6 @@ Normally run through `sigilune sign-manifest` / `sigilune verify-manifest`.";
             }
 
             referencedIdentity.SetAttribute("publicKeyToken", appIdentity.GetAttribute("publicKeyToken"));
-            SaveManifest(doc, deploymentPath);
-            Console.WriteLine($"Updated the reference to {appName} in {Path.GetFullPath(deploymentPath)}");
         }
 
         private static string LastSegment(string codebase) =>

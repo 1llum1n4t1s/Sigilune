@@ -15,6 +15,7 @@ install.ps1（R2 からの取得）と scripts/Publish-R2.ps1（入力検査）�
   - Publish-R2.ps1 -ValidateOnly: 正常系と、.sha256 不一致・zip 名違いの失敗
   - ユーザー PATH の合成（Get-UserPathUpdate）: %VAR% を展開せずに保持・値種別の保持・重複判定・非文字列値の拒否
   - 本体が展開してしまう旧方式（[Environment]::Get/SetEnvironmentVariable の 'User'）へ戻っていないこと（静的検査）
+  - 補助ツールの .config は、同梱しているランタイム指定だけを受け付けること（Test-ManifestToolConfig）
   - install.ps1 が ASCII のみであること（Windows PowerShell 5.1 は BOM なし UTF-8 を CP932 で読むため）と、5.1 の -File 経路
 実レジストリ・実 PATH には触れない（install.ps1 の起動はすべて -NoPath、PATH 合成は AST から取り出した関数だけを実行する）。
 #>
@@ -152,6 +153,32 @@ try {
         Assert-That ($out -match 'add=%SIGILUNE_TEST_BIN%;C:\\Tools;C:\\New\\Sigilune\|ExpandString' -and $out -match 'dup=True') 'powershell.exe 5.1 でも同じ結果になる'
     }
 
+    Write-Host '補助ツールの .config の検査（署名できないため内容で判定する）'
+    $configFnAst = $psAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-ManifestToolConfig' }, $true) | Select-Object -First 1
+    Assert-That ($null -ne $configFnAst) 'install.ps1 に Test-ManifestToolConfig がある'
+    $configCases = [ordered]@{
+        'shipped.config'  = @($true, '<?xml version="1.0" encoding="utf-8"?><configuration><startup><supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.8" /></startup></configuration>')
+        'runtime.config'  = @($false, '<configuration><startup><supportedRuntime version="v4.0" /></startup><runtime><developmentMode developerInstallation="true" /></runtime></configuration>')
+        'prefixed.config' = @($false, '<x:configuration xmlns:x="urn:x"><x:runtime /></x:configuration>')
+        'dtd.config'      = @($false, '<!DOCTYPE configuration [<!ENTITY e "x">]><configuration />')
+        'broken.config'   = @($false, '<configuration><startup>')
+    }
+    $configDir = Join-Path $WorkDirectory 'config #1'
+    New-Item -ItemType Directory -Path $configDir -Force | Out-Null
+    foreach ($name in $configCases.Keys) { [IO.File]::WriteAllText((Join-Path $configDir $name), $configCases[$name][1], [Text.UTF8Encoding]::new($false)) }
+    $configScript = Join-Path $WorkDirectory 'config-check.ps1'
+    $configBody = @(
+        $configFnAst.Extent.Text,
+        "Get-ChildItem -LiteralPath '$($configDir -replace "'", "''")' | ForEach-Object { Write-Output (`$_.Name + '=' + (Test-ManifestToolConfig `$_.FullName)) }"
+    ) -join "`n"
+    [IO.File]::WriteAllText($configScript, $configBody, [Text.UTF8Encoding]::new($false))
+    foreach ($shell in @('pwsh') + @(if ($ps51) { $ps51.Source })) {
+        $out = & $shell -NoProfile -ExecutionPolicy Bypass -File $configScript 2>&1 | Out-String
+        foreach ($name in $configCases.Keys) {
+            Assert-That ($out -match "(?m)^$([regex]::Escape($name))=$($configCases[$name][0])\s*$") "$([IO.Path]::GetFileNameWithoutExtension($shell)): $name は $(if ($configCases[$name][0]) { '受け付ける' } else { '拒否する' })"
+        }
+    }
+
     # install.ps1 は保存して 5.1 で実行され得る（README の保存実行）ため ASCII だけにしてある（BOM なし UTF-8 の日本語は CP932 として読まれ、改行を巻き込む）。
     Write-Host 'install.ps1 は ASCII のみ・powershell.exe 5.1 -File でも動く'
     $nonAscii = @([IO.File]::ReadAllBytes($install) | Where-Object { $_ -gt 127 }).Count
@@ -191,6 +218,31 @@ try {
     $r = Invoke-Install @()
     Assert-That ($r.ExitCode -ne 0 -and $r.Output -match 'unexpected files') 'latest.json が想定外のパスを指せば失敗し、取りに行かない'
     Assert-That (-not ($r.Requests | Where-Object { $_ -like '*evil*' })) '想定外のパスへは接続しない'
+
+    Write-Host '-InstallDir の検査と絶対化'
+    $dirCwd = Join-Path $WorkDirectory 'dir-cwd'
+    New-Item -ItemType Directory -Path $dirCwd -Force | Out-Null
+    $dirFnAst = $psAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Resolve-InstallDir' }, $true) | Select-Object -First 1
+    Assert-That ($null -ne $dirFnAst) 'install.ps1 に Resolve-InstallDir がある'
+    # 値 -> 期待する結果（'!' は拒否）
+    $dirCases = [ordered]@{
+        '' = '!'; ' ' = '!'; '%SystemRoot%\x' = '!'; '%SIGILUNE_UNDEFINED%\x' = '!'; 'C:' = '!'; 'HKCU:\x' = '!'; 'Cert:\x' = '!'; 'FileSystem::C:' = '!'
+        'tools\bin' = (Join-Path $dirCwd 'tools\bin'); 'C:\100%\x' = 'C:\100%\x'; '\\server\share\x' = '\\server\share\x'
+    }
+    $dirScript = Join-Path $WorkDirectory 'dir-check.ps1'
+    $dirBody = @($dirFnAst.Extent.Text) + @($dirCases.Keys | ForEach-Object { "try { `$r = Resolve-InstallDir '$_' } catch { `$r = '!' }; Write-Output ('[$_]=' + `$r + '|')" })
+    [IO.File]::WriteAllText($dirScript, ($dirBody -join "`n"), [Text.UTF8Encoding]::new($false))
+    foreach ($shell in @('pwsh') + @(if ($ps51) { $ps51.Source })) {
+        $shellName = [IO.Path]::GetFileNameWithoutExtension($shell)
+        Push-Location -LiteralPath $dirCwd
+        try {
+            $out = & $shell -NoProfile -ExecutionPolicy Bypass -File $dirScript 2>&1 | Out-String -Width 4096
+            foreach ($value in $dirCases.Keys) { Assert-That ($out.Contains("[$value]=$($dirCases[$value])|")) "${shellName}: '$value' -> $($dirCases[$value])" }
+            $requests.Clear()
+            $out = & $shell -NoProfile -ExecutionPolicy Bypass -Command "& '$($install -replace "'", "''")' -BaseUrl '$prefix' -InstallDir '' -NoPath" 2>&1 | Out-String
+            Assert-That ($LASTEXITCODE -ne 0 -and $out -match 'must not be empty' -and $requests.Count -eq 0) "${shellName}: 本体も取得前に検査する"
+        } finally { Pop-Location }
+    }
 
     Write-Host 'HTTPS 限定'
     $target = Join-Path $WorkDirectory 'install-http'

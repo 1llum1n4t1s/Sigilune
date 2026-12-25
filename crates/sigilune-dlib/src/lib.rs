@@ -28,6 +28,7 @@ use serde::Deserialize;
 use sigilune_core::cert::{Cert, intermediate_for};
 use sigilune_core::session::{self, LoginPolicy};
 use sigilune_core::signer::{DigestSigner, LocalKeySigner};
+use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 use windows_sys::Win32::Foundation::{
@@ -146,7 +147,7 @@ unsafe fn sign_impl(
     if !chain_store.is_null()
         && let Some(inter) = intermediate_for(&leaf)
     {
-        unsafe {
+        let added = unsafe {
             CertAddCertificateContextToStore(
                 chain_store,
                 inter.as_ptr(),
@@ -154,6 +155,13 @@ unsafe fn sign_impl(
                 std::ptr::null_mut(),
             )
         };
+        // 署名自体は有効なので止めないが、チェーンが埋め込まれないおそれがあることは知らせる。
+        if added == 0 {
+            let e = std::io::Error::last_os_error();
+            report(format_args!(
+                "warning: could not add the intermediate CA certificate: {e}"
+            ));
+        }
     }
 
     // 署名は呼出し元が解放するプロセスヒープへ置く。
@@ -170,15 +178,21 @@ unsafe fn sign_impl(
     Ok(())
 }
 
+/// signtool のコンソールへ知らせる。`eprintln!` は書込みに失敗するとパニックし、有効な署名を失敗に変えたり
+/// FFI 境界を越えたりするため、失敗は無視する。
+fn report(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "sigilune-dlib: {message}");
+}
+
 unsafe fn guarded(f: impl FnOnce() -> std::result::Result<(), Failure>) -> HRESULT {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(())) => S_OK,
         Ok(Err(Failure(hr, e))) => {
-            eprintln!("sigilune-dlib: {e:#}");
+            report(format_args!("{e:#}"));
             hr
         }
         Err(_) => {
-            eprintln!("sigilune-dlib: internal error (panic)");
+            report(format_args!("internal error (panic)"));
             E_FAIL
         }
     }
