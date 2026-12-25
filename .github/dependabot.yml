@@ -1,5 +1,5 @@
 # Rust の依存は1つの Cargo ワークスペース（crates/*）が持つ。
-# ssign-core は "=0.1.8" の完全一致で固定しているため、版を上げる PR は本番アカウントでの
+# ssign-core は "=0.1.9" の完全一致で固定しているため、版を上げる PR は本番アカウントでの
 # exe / MSIX の署名・独立検証をやり直してから取り込む（AGENTS.md の「変更時の注意」）。
 # そのため ssign-core と、ssign-core と版を揃える reqwest はグループに入れず単独の PR にする。
 # major の更新は minor/patch のグループと分けたままにする。

@@ -19,4 +19,4 @@ anyhow.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 clap = { version = "4", features = ["derive", "wrap_help"] }
-rpassword = "7"
+rpassword = "8"
