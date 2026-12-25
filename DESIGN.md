@@ -24,7 +24,7 @@ Sigilune の現在の設計・境界・データの流れ・不変条件をま�
 
 1. `sigilune sign` が対象を確認する（存在・重複・`WinVerifyTrust` で未署名か。署名済みは `--replace`（上書き）か `--skip-signed`（有効な署名なら対象から外す。無効な署名は拒否）がなければ拒否。入れ子署名（`/as`）は検証が先頭の署名しか見ないため未提供）。
 2. `session::acquire` でセッションを得る（下記）。署名者の CN をここで確定する。
-3. `signtool sign /fd SHA256 /td SHA256 /tr <TSA> /dlib sigilune_dlib.dll <files>` を1回で実行する。
+3. `signtool sign /fd SHA256 /td SHA256 /tr <TSA> /dlib sigilune_dlib.dll <files>` を1回で実行する。`--json` のときは signtool の標準出力を標準エラーへ回し、標準出力を JSON だけにする。
 4. signtool（SignerSignEx3）が形式ごとに署名データを組み立て、認証属性のダイジェスト（SHA-256, 32バイト）を dlib へ渡す。
 5. dlib が同じセッションを取得してクラウドに署名させ、RSA PKCS#1 v1.5 署名（big-endian）・署名者証明書・中間証明書を返す。
 6. signtool が RFC 3161 タイムスタンプを付けて埋め込む。
@@ -49,12 +49,9 @@ main のコミットに付けた軽量タグ `v<version>` の push で署名し�
 - ログイン失敗時に自動再試行しない（アカウントロック・不正検知を避ける）。
 - `sign --no-login` は、署名の途中でセッションが切れてもログインしない。CLI が signtool の環境変数 `SIGILUNE_NO_LOGIN=1` で dlib へ伝える。
 - `logout --forget` は、登録を消してからセッションを消す（割り込んだ別プロセスが残っている登録でログインし直さないようにする）。
-- dlib は SHA-256 の32バイトダイジェスト以外を `NTE_BAD_ALGID` で拒否する。パニックを FFI 境界の外へ出さず `E_FAIL` にする。
-- dlib は、署名器（通信スレッドを持つ）を作る前に自分自身をプロセス終了まで固定する（`GET_MODULE_HANDLE_EX_FLAG_PIN`）。signtool はファイルごとに dlib を `FreeLibrary` して読み込み直すため、固定しないと残ったスレッドが消えたコードを実行して signtool ごと落ちる（0xC0000005）。署名器はファイル間で使い回し、残り120秒以下になったら取り直す。
-- dlib の出力メモリは `HeapAlloc(GetProcessHeap())`、証明書は所有権を移した `CERT_CONTEXT`（呼出し元が解放）。
-- 同梱の中間証明書は署名者の発行者と一致したものだけをチェーン用ストアへ追加する。
 - `ssign-core` は完全一致（`=0.1.9`）で固定する。上げるときは本番アカウントで exe と MSIX の署名・検証をやり直す。
-- テスト用ローカル鍵バックエンドは dlib のメタデータ（`/dmdf`）で `local_key_pem` と `local_cert` を両方指定したときだけ使われる。
+
+dlib の FFI 契約・DLL の固定・中間証明書・テスト用バックエンドの条件は [docs/design/dlib-contract.md](docs/design/dlib-contract.md) にある。dlib を変える前に読む。
 
 ## 検証状況
 
