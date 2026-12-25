@@ -154,10 +154,7 @@ Normally run through `sigilune sign-manifest` / `sigilune verify-manifest`.";
                     }
 
                     // 書き込めないファイルは、クラウドで署名する前に見つける。
-                    foreach (string path in application == null ? files : files.Concat(new[] { application }))
-                    {
-                        ForFile(path, () => OpenForWrite(path, FileMode.Open).Dispose());
-                    }
+                    CheckWritable(application == null ? files : files.Concat(new[] { application }));
 
                     // 途中で失敗しても署名前と署名後のファイルが混ざらないよう、全件の署名が済んでから書き込む。
                     List<KeyValuePair<string, byte[]>> signed = new List<KeyValuePair<string, byte[]>>();
@@ -182,9 +179,9 @@ Normally run through `sigilune sign-manifest` / `sigilune verify-manifest`.";
                         });
                     }
 
+                    WriteManifests(signed);
                     foreach (KeyValuePair<string, byte[]> item in signed)
                     {
-                        ForFile(item.Key, () => WriteManifest(item.Key, item.Value));
                         Console.WriteLine($"Signed {Path.GetFullPath(item.Key)}");
                     }
                 }
@@ -200,16 +197,125 @@ Normally run through `sigilune sign-manifest` / `sigilune verify-manifest`.";
         /// <summary>
         /// 既存のファイルを書込み用に開く。事前確認と実際の書込みで、開ける条件を揃える
         /// （File.WriteAllBytes の FileMode.Create は、隠し属性・システム属性のファイルでだけ失敗する）。
+        /// バッファは使わない（大きさ 1）。溜めると、失敗した書込みがバッファに残って、元へ戻す処理と Dispose で再び書かれる。
         /// </summary>
-        private static FileStream OpenForWrite(string path, FileMode mode) =>
-            File.Open(path, mode, FileAccess.Write, FileShare.Read);
+        private static FileStream OpenForWrite(string path) =>
+            new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, 1);
 
-        private static void WriteManifest(string path, byte[] content)
+        /// <summary>
+        /// 全ファイルを書込み用に開けることを確かめる。本番の書込みと同じく同時に開き、
+        /// 同じ実体を別名（ハードリンクや大文字小文字の違い）で2回渡された場合もここで失敗させる。
+        /// </summary>
+        private static void CheckWritable(IEnumerable<string> files)
         {
-            using (FileStream stream = OpenForWrite(path, FileMode.Truncate))
+            List<FileStream> streams = new List<FileStream>();
+            try
             {
-                stream.Write(content, 0, content.Length);
+                foreach (string path in files.Select(Path.GetFullPath).Distinct(StringComparer.Ordinal))
+                {
+                    ForFile(path, () => streams.Add(OpenForWrite(path)));
+                }
             }
+            finally
+            {
+                foreach (FileStream stream in streams)
+                {
+                    stream.Dispose();
+                }
+            }
+        }
+
+        /// <summary>書込み中の1ファイル。失敗したときに戻せるよう、元の内容を持つ。</summary>
+        private sealed class PendingWrite
+        {
+            public string Path;
+            public FileStream Stream;
+            public byte[] Original;
+            public byte[] Content;
+        }
+
+        /// <summary>
+        /// 全件をまとめて書き込む。全ファイルを開いて必要な大きさを確保してから上書きし（ディスク不足は上書きの前に分かる）、
+        /// 途中で失敗したら全件を元の内容へ戻す。
+        /// </summary>
+        private static void WriteManifests(IEnumerable<KeyValuePair<string, byte[]>> files)
+        {
+            List<PendingWrite> writes = new List<PendingWrite>();
+            try
+            {
+                // 同じファイルが2回渡されたときは、後の内容を1回だけ書く（二重には開けない）。
+                foreach (IGrouping<string, KeyValuePair<string, byte[]>> group in files.GroupBy(f => Path.GetFullPath(f.Key), StringComparer.Ordinal))
+                {
+                    ForFile(group.Key, () =>
+                    {
+                        PendingWrite write = new PendingWrite { Path = group.Key, Content = group.Last().Value, Stream = OpenForWrite(group.Key) };
+                        writes.Add(write);
+                        write.Original = ReadAll(write.Stream);
+                    });
+                }
+
+                try
+                {
+                    foreach (PendingWrite write in writes)
+                    {
+                        ForFile(write.Path, () => write.Stream.SetLength(Math.Max(write.Original.Length, write.Content.Length)));
+                    }
+
+                    foreach (PendingWrite write in writes)
+                    {
+                        ForFile(write.Path, () => Overwrite(write.Stream, write.Content));
+                    }
+                }
+                catch
+                {
+                    foreach (PendingWrite write in writes)
+                    {
+                        try
+                        {
+                            Overwrite(write.Stream, write.Original);
+                        }
+                        catch (Exception e)
+                        {
+                            Console.Error.WriteLine($"Could not restore {write.Path}: {Describe(e)}");
+                        }
+                    }
+
+                    throw;
+                }
+            }
+            finally
+            {
+                foreach (PendingWrite write in writes)
+                {
+                    write.Stream.Dispose();
+                }
+            }
+        }
+
+        private static byte[] ReadAll(FileStream stream)
+        {
+            byte[] content = new byte[stream.Length];
+            int offset = 0;
+            while (offset < content.Length)
+            {
+                int read = stream.Read(content, offset, content.Length - offset);
+                if (read == 0)
+                {
+                    throw new EndOfStreamException();
+                }
+
+                offset += read;
+            }
+
+            return content;
+        }
+
+        private static void Overwrite(FileStream stream, byte[] content)
+        {
+            stream.Position = 0;
+            stream.Write(content, 0, content.Length);
+            stream.Flush();
+            stream.SetLength(content.Length);
         }
 
         /// <summary>1ファイル分の処理。例外の文言にはパスが無いことがあるため、失敗したファイルを標準エラーへ出す。</summary>
@@ -275,7 +381,7 @@ Normally run through `sigilune sign-manifest` / `sigilune verify-manifest`.";
             string application = q.Dequeue();
             XmlDocument doc = LoadManifest(deployment);
             UpdateReference(doc, deployment, application, File.ReadAllBytes(application));
-            WriteManifest(deployment, SaveManifest(doc));
+            WriteManifests(new[] { new KeyValuePair<string, byte[]>(deployment, SaveManifest(doc)) });
             Console.WriteLine($"Updated the reference to {Path.GetFileName(application)} in {Path.GetFullPath(deployment)}");
             return 0;
         }

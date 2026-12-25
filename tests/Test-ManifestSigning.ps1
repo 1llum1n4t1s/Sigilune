@@ -132,12 +132,22 @@ try {
         if ($LASTEXITCODE -eq 0) { throw "[atomic] ${Case}: signing succeeded" }
         if (-not $output.Contains("Failed: $FailedFile")) { throw "[atomic] ${Case}: the failed file is not reported: $output" }
         foreach ($name in 'Sample.exe.manifest', 'Sample.application') {
-            if ((Get-FileHash -LiteralPath (Join-Path $atomicDir $name)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $template $name)).Hash) { throw "[atomic] ${Case}: $name was changed although signing failed" }
+            # Get-FileHash は大きな単位で読もうとして、下のロックに当たる。
+            $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $template $name)))
+            if ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $atomicDir $name))) -cne $before) { throw "[atomic] ${Case}: $name was changed although signing failed" }
         }
     }
     Assert-FailsUnchanged 'broken manifest' $broken @($deployment, $broken)
     Set-ItemProperty -LiteralPath $deployment -Name IsReadOnly -Value $true
     try { Assert-FailsUnchanged 'read-only manifest' $deployment @($deployment) } finally { Set-ItemProperty -LiteralPath $deployment -Name IsReadOnly -Value $false }
+    # 書込みそのものが途中で失敗しても、先に書いた分を含めて元へ戻ること。署名で伸びる範囲だけを別のハンドルで
+    # ロックすると、事前確認と読み込み（4096 バイト単位）は通り、2件目の書込みだけが失敗する。
+    $holder = [IO.File]::Open($deployment, 'Open', 'Read', 'ReadWrite')
+    try {
+        if ($holder.Length -gt 4096) { throw '[atomic] the sample is too large for this case' }
+        $holder.Lock(4096, 1MB)
+        Assert-FailsUnchanged 'write failure' $deployment @($deployment)
+    } finally { $holder.Dispose() }
     # 事前確認を通る隠しファイルは、書込みでも失敗しないこと。
     (Get-Item -LiteralPath $deployment).Attributes = 'Hidden'
     Invoke-Checked 'sigilune-manifest sign (hidden file)' { & $Tool sign --test-pfx $pfx --no-timestamp --application $app $deployment }
